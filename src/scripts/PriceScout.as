@@ -3,8 +3,13 @@ package
    import flash.display.MovieClip;
    import flash.display.Shape;
    import flash.events.Event;
+   import flash.events.IOErrorEvent;
+   import flash.events.SecurityErrorEvent;
    import flash.events.TimerEvent;
    import flash.filters.GlowFilter;
+   import flash.net.URLLoader;
+   import flash.net.URLLoaderDataFormat;
+   import flash.net.URLRequest;
    import flash.text.AntiAliasType;
    import flash.text.TextField;
    import flash.text.TextFieldAutoSize;
@@ -116,10 +121,17 @@ package
       // market-price mode (which sets 0 instead), and shown dimmed.
       private static const MARKET_MIN_VENDORS:int = 2;
 
-      // Price panel: centred under the vendor menu, growing upward from PANEL_BOTTOM, in
-      // HUD coordinates (1920x1080).
+      // Price panel: centred under the vendor menu, growing upward from its bottom edge, in
+      // HUD coordinates (1920x1080). Better Containers moves the button bar up to just
+      // under its lists, leaving the bottom of the screen free; the game's own menu keeps
+      // its button bar there, so without Better Containers the panel sits above that bar.
       private static const PANEL_CENTER_X:Number = 960;
-      private static const PANEL_BOTTOM:Number = 1066;
+      private static const PANEL_BOTTOM_BC:Number = 1066;
+      private static const PANEL_BOTTOM_VANILLA:Number = 1018;
+      // Better Containers is loaded when its SWF can be read. PriceScout.swf is read too,
+      // to tell "not installed" from "files can't be read this way".
+      private static const BC_SWF:String = "BetterContainers.swf";
+      private static const OWN_SWF:String = "PriceScout.swf";
       private static const PANEL_PAD_X:Number = 14;
       private static const PANEL_PAD_Y:Number = 7;
       private static const PANEL_LINE_GAP:Number = 4;
@@ -193,6 +205,9 @@ package
       private var closedModes:Object = {};
       private var reopenTimer:Timer;
       private var panelBox:Shape;
+      // True or false once both probes finish; null while unknown (Better Containers' layout).
+      private var betterContainers:Object = null;
+      private var probeResults:Object = {};
       private var panelFields:Array = [];
       private var diag:Object;
       private var fullDiagnostics:Boolean = false;
@@ -232,6 +247,7 @@ package
             "lastOffers":null,
             "lastRecorded":[],
             "rewatches":0,
+            "betterContainers":"not checked",
             "eventLog":[],
             "errors":[]
          };
@@ -242,6 +258,7 @@ package
       {
          removeEventListener(Event.ADDED_TO_STAGE,this.onAddedToStage);
          this.createStatus();
+         this.probeBetterContainers();
          try
          {
             this.topLevel = stage.getChildAt(0);
@@ -380,6 +397,7 @@ package
             "historyLoad":this.diag.historyLoad,
             "subscribe":this.diag.subscribe,
             "hotkey":this.diag.hotkey,
+            "betterContainers":this.diag.betterContainers,
             "feed":this.diag.feed,
             "recorded":this.diag.recorded,
             "errors":this.diag.errors
@@ -2166,7 +2184,7 @@ package
                this.panelFields[i].visible = false;
             }
             left = PANEL_CENTER_X - (panelWidth + PANEL_PAD_X * 2) / 2;
-            top = PANEL_BOTTOM - (panelHeight + PANEL_PAD_Y * 2);
+            top = (this.betterContainers === false ? PANEL_BOTTOM_VANILLA : PANEL_BOTTOM_BC) - (panelHeight + PANEL_PAD_Y * 2);
             this.panelBox.graphics.clear();
             this.panelBox.graphics.beginFill(COLOR_PANEL,PANEL_ALPHA);
             this.panelBox.graphics.drawRect(left,top,panelWidth + PANEL_PAD_X * 2,panelHeight + PANEL_PAD_Y * 2);
@@ -2193,6 +2211,73 @@ package
          {
             this.addError("price panel: " + error.message);
          }
+      }
+
+      // ---- Better Containers check ------------------------------------------------
+
+      // Reads Better Containers' SWF and PriceScout's own, so the panel can sit where each
+      // vendor menu leaves room. Nothing is run; only whether each file can be read matters.
+      private function probeBetterContainers() : void
+      {
+         this.diag.betterContainers = "checking";
+         this.probe(OWN_SWF);
+         this.probe(BC_SWF);
+      }
+
+      private function probe(path:String) : void
+      {
+         var loader:URLLoader = new URLLoader();
+         var self:PriceScout = this;
+         var done:Function = function(found:Boolean, detail:String):void
+         {
+            loader.removeEventListener(Event.COMPLETE,onComplete);
+            loader.removeEventListener(IOErrorEvent.IO_ERROR,onError);
+            loader.removeEventListener(SecurityErrorEvent.SECURITY_ERROR,onError);
+            self.probeDone(path,found,detail);
+         };
+         var onComplete:Function = function(e:Event):void
+         {
+            done(true,"read");
+         };
+         var onError:Function = function(e:Event):void
+         {
+            done(false,e.type);
+         };
+         loader.dataFormat = URLLoaderDataFormat.BINARY;
+         loader.addEventListener(Event.COMPLETE,onComplete);
+         loader.addEventListener(IOErrorEvent.IO_ERROR,onError);
+         loader.addEventListener(SecurityErrorEvent.SECURITY_ERROR,onError);
+         try
+         {
+            loader.load(new URLRequest(path));
+         }
+         catch(error:Error)
+         {
+            done(false,"error: " + error.message);
+         }
+      }
+
+      private function probeDone(path:String, found:Boolean, detail:String) : void
+      {
+         this.probeResults[path] = {"found":found,"detail":detail};
+         if(this.probeResults[OWN_SWF] == null || this.probeResults[BC_SWF] == null)
+         {
+            return;
+         }
+         if(this.probeResults[OWN_SWF].found != true)
+         {
+            // Can't read files this way, so Better Containers' layout stays.
+            this.betterContainers = null;
+            this.diag.betterContainers = "unknown: " + OWN_SWF + " " + this.probeResults[OWN_SWF].detail;
+         }
+         else
+         {
+            this.betterContainers = this.probeResults[BC_SWF].found == true;
+            this.diag.betterContainers = this.betterContainers ? "loaded" : "not loaded (" + this.probeResults[BC_SWF].detail + ")";
+         }
+         this.logEvent("Better Containers: " + this.diag.betterContainers);
+         this.diagDirty = true;
+         this.diagMustSave = true;
       }
 
       // ---- On-screen status ---------------------------------------------------------
