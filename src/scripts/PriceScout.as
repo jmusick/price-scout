@@ -88,6 +88,10 @@ package
       private static const DAY_SECONDS:Number = 86400;
 
       private static const STATUS_FONT:String = "$MAIN_Font_Bold";
+      // Panel text sizes: one for everything, a larger one for the sell price. Styles differ
+      // by colour, not size.
+      private static const TEXT_SIZE:int = 16;
+      private static const PRICE_SIZE:int = 19;
       private static const STATUS_X:Number = 40;
       private static const STATUS_Y:Number = 140;
       private static const STATUS_PAD:Number = 6;
@@ -2094,22 +2098,22 @@ package
          switch(style)
          {
             case "label":
-               return new TextFormat(STATUS_FONT,13,COLOR_ACCENT,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_ACCENT,true);
             case "name":
-               return new TextFormat(STATUS_FONT,16,COLOR_TEXT,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_TEXT,true);
             case "price":
-               return new TextFormat(STATUS_FONT,19,COLOR_ACCENT,true);
+               return new TextFormat(STATUS_FONT,PRICE_SIZE,COLOR_ACCENT,true);
             case "value":
-               return new TextFormat(STATUS_FONT,16,COLOR_TEXT,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_TEXT,true);
             case "good":
-               return new TextFormat(STATUS_FONT,15,COLOR_GOOD,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_GOOD,true);
             case "bad":
             case "badgap":
-               return new TextFormat(STATUS_FONT,15,COLOR_BAD,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_BAD,true);
             case "gap":
-               return new TextFormat(STATUS_FONT,15,COLOR_TEXT,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_TEXT,true);
             default:
-               return new TextFormat(STATUS_FONT,14,COLOR_DIM,true);
+               return new TextFormat(STATUS_FONT,TEXT_SIZE,COLOR_DIM,true);
          }
       }
 
@@ -2287,7 +2291,7 @@ package
       // The backing box is plain vector art, so it shows even if the font does not.
       private function createStatus() : void
       {
-         this.statusFormat = new TextFormat(STATUS_FONT,16,0xFFFFFF,true);
+         this.statusFormat = new TextFormat(STATUS_FONT,TEXT_SIZE,0xFFFFFF,true);
          this.statusBox = new Shape();
          this.statusBox.x = STATUS_X;
          this.statusBox.y = STATUS_Y;
