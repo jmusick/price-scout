@@ -86,6 +86,27 @@ package
       private static const CODE_OBJECT_WAIT_FRAMES:int = 1800;
       private static const SAVE_INTERVAL_MS:int = 3000;
       private static const DAY_SECONDS:Number = 86400;
+      // Long jobs (saving the history, feeding Better Containers) run a slice per frame,
+      // at most this long, so the game never waits on them however big the history is.
+      private static const JOB_BUDGET_MS:int = 3;
+      // While your own machine waits for the feed (market-price mode, F10) it gets this
+      // long a frame instead, to be done before you press M; you are in a menu then.
+      private static const VISIT_BUDGET_MS:int = 30;
+      // Reading the saved files at login gets this long a frame: nothing can be saved or
+      // suggested until they are in.
+      private static const LOAD_BUDGET_MS:int = 8;
+      // Saved files are read through a window of this many characters (see beginRead).
+      private static const READ_WINDOW:int = 2048;
+      // The Better Containers feed waits until no menu has been open for this long, so it
+      // does not run as a menu closes and the game resumes.
+      private static const FEED_QUIET_MS:int = 5000;
+      // Steps of the Better Containers feed job.
+      private static const FEED_LOAD:int = 0;
+      private static const FEED_READ:int = 1;
+      private static const FEED_PRICES:int = 2;
+      private static const FEED_APPLY:int = 3;
+      private static const FEED_ENCODE_BC:int = 4;
+      private static const FEED_ENCODE_RECORD:int = 5;
 
       private static const STATUS_FONT:String = "$MAIN_Font_Bold";
       // Panel text sizes: one for everything, a larger one for the sell price. Styles differ
@@ -232,6 +253,51 @@ package
       private var jsonPos:int;
       private var jsonBackslash:int = -1;
 
+      // History keys by plain item name, for the legendary and by-name lookups, which
+      // would otherwise read every key in the history.
+      private var keysByName:Object = {};
+      // Each item's encoded "key":[entries] text, kept until its entries change, so a save
+      // only encodes the items recorded since the last one.
+      private var itemText:Object = {};
+
+      // Jobs run a slice per frame by runJobs: {name, step(deadline):Boolean done, ...}.
+      private var jobs:Array = [];
+      // The login load: the file being read, the oldest entry kept, and how many were older.
+      private var loadReader:Object;
+      private var loadCutoff:Number = 0;
+      private var loadDropped:int = 0;
+      private var historySaving:Boolean = false;
+      private var saveKeys:Array;
+      private var saveParts:Array;
+      private var saveIndex:int = 0;
+      // Chunked encoding of flat objects (key -> value) for the jobs: see encodeSlice.
+      private var encObjects:Array;
+      private var encKeys:Array;
+      private var encIndex:int = 0;
+      private var encParts:Array;
+      private var encDone:Array;
+      // The Better Containers feed job, and what it is working on.
+      private var feedRunning:Boolean = false;
+      // Asked for again while running: run once more when done, with the latest state.
+      private var feedAgain:Boolean = false;
+      // Your own machine is waiting for this feed (market-price mode or F10).
+      private var feedForVisit:Boolean = false;
+      private var feedStep:int = 0;
+      private var feedMode:Boolean = false;
+      private var feedLoaded:String;
+      private var feedDoc:Object;
+      private var feedReader:Object;
+      private var feedKeys:Array;
+      private var feedIndex:int = 0;
+      private var feedPrices:Object;
+      private var feedCounts:Object;
+      private var writtenBefore:Object;
+      private var originalsBefore:Object;
+      private var menuClosedAt:int = 0;
+      // Better Containers' file as last parsed or written, kept while its text is unchanged.
+      private var bcDoc:Object;
+      private var statusLine:String;
+
       public function PriceScout()
       {
          super();
@@ -252,6 +318,7 @@ package
             "lastRecorded":[],
             "rewatches":0,
             "betterContainers":"not checked",
+            "timings":{},
             "eventLog":[],
             "errors":[]
          };
@@ -403,6 +470,7 @@ package
             "hotkey":this.diag.hotkey,
             "betterContainers":this.diag.betterContainers,
             "feed":this.diag.feed,
+            "timings":this.diag.timings,
             "recorded":this.diag.recorded,
             "errors":this.diag.errors
          };
@@ -445,10 +513,15 @@ package
          }
       }
 
+      // Reads the history, then the feed record, as jobs, a slice per frame. Until both are
+      // in, historyLoaded is false: nothing is saved or fed, and F10 waits.
       private function loadHistory() : void
       {
          var stored:* = undefined;
-         var parsed:Object = null;
+         var started:int = getTimer();
+         this.diag.historyLoad = "loading";
+         this.loadCutoff = nowSeconds() - HISTORY_KEEP_DAYS * DAY_SECONDS;
+         this.loadDropped = 0;
          try
          {
             stored = this.codeObj.modStorage.load(HISTORY_STORE);
@@ -458,11 +531,34 @@ package
             }
             else
             {
-               parsed = this.parseJson(String(stored)) as Object;
-               if(parsed != null && parsed.items != null)
+               this.loadReader = beginRead(String(stored),this.addLoaded);
+               this.diag.timings.historyFile = {
+                  "chars":this.loadReader.length,
+                  "readMs":getTimer() - started
+               };
+            }
+         }
+         catch(error:Error)
+         {
+            this.diag.historyLoad = "error: " + error.message;
+            this.historySaveBlocked = true;
+         }
+         this.addJob("historyLoad",this.historyLoadStep);
+      }
+
+      private function historyLoadStep(deadline:int) : Boolean
+      {
+         try
+         {
+            if(this.loadReader != null)
+            {
+               if(!this.readSlice(this.loadReader,deadline))
                {
-                  this.mergeLoaded(parsed.items);
-                  this.diag.historyLoad = "ok, " + this.pruneHistory() + " entries older than " + HISTORY_KEEP_DAYS + " days dropped";
+                  return false;
+               }
+               if(this.loadReader.doc.items != null)
+               {
+                  this.diag.historyLoad = "ok, " + this.loadDropped + " entries older than " + HISTORY_KEEP_DAYS + " days dropped";
                }
                else
                {
@@ -476,57 +572,77 @@ package
             this.diag.historyLoad = "error: " + error.message;
             this.historySaveBlocked = true;
          }
+         this.loadReader = null;
          // A file that exists but cannot be read is never overwritten: saving would replace
          // all its history with this session's prices.
          if(this.historySaveBlocked)
          {
             this.addError(HISTORY_STORE + ".json could not be read, so it will not be saved this session");
          }
-         this.historyLoaded = true;
-         this.loadFeedRecord();
-         this.feedPending = true;
-      }
-
-      // Drops entries older than HISTORY_KEEP_DAYS (suggestions only use SUGGEST_DAYS), and
-      // items left with none, so the file stops growing. Returns how many were dropped.
-      private function pruneHistory() : int
-      {
-         var cutoff:Number = nowSeconds() - HISTORY_KEEP_DAYS * DAY_SECONDS;
-         var keys:Array = [];
-         var key:String = null;
-         var kept:Array = null;
-         var entry:Array = null;
-         var dropped:int = 0;
-         for(key in this.history)
-         {
-            keys.push(key);
-         }
-         for each(key in keys)
-         {
-            kept = [];
-            for each(entry in this.history[key])
-            {
-               if(Number(entry[0]) >= cutoff)
-               {
-                  kept.push(entry);
-               }
-            }
-            dropped += (this.history[key] as Array).length - kept.length;
-            if(kept.length == 0)
-            {
-               delete this.history[key];
-            }
-            else
-            {
-               this.history[key] = kept;
-            }
-         }
-         if(dropped > 0)
+         if(this.loadDropped > 0)
          {
             this.historyDirty = true;
-            this.historyVersion++;
          }
-         return dropped;
+         this.historyVersion++;
+         this.loadFeedRecord();
+         return true;
+      }
+
+      // One item from the history file. Entries older than HISTORY_KEEP_DAYS are dropped
+      // (suggestions only use SUGGEST_DAYS), and items left with none, so the file stops
+      // growing. Prices recorded while the file loads go after the stored ones.
+      private function addLoaded(section:String, key:String, value:*) : void
+      {
+         var stored:Array = value as Array;
+         var recorded:Array = null;
+         var kept:Array = [];
+         var entry:Array = null;
+         if(section != "items" || stored == null)
+         {
+            return;
+         }
+         for each(entry in stored)
+         {
+            if(entry != null && Number(entry[0]) >= this.loadCutoff)
+            {
+               kept.push(entry);
+            }
+         }
+         this.loadDropped += stored.length - kept.length;
+         recorded = this.history[key] as Array;
+         if(recorded == null)
+         {
+            if(kept.length > 0)
+            {
+               this.history[key] = kept;
+               this.indexKey(key);
+            }
+            return;
+         }
+         for each(entry in recorded)
+         {
+            if(!hasEntry(kept,entry[3],Number(entry[1]),Number(entry[0])))
+            {
+               kept.push(entry);
+            }
+         }
+         this.history[key] = kept;
+         delete this.itemText[key];
+      }
+
+      // Whether list already has this vendor's price on the day of time.
+      private static function hasEntry(list:Array, vendor:String, price:Number, time:Number) : Boolean
+      {
+         var day:Number = Math.floor(time / DAY_SECONDS);
+         var old:Array = null;
+         for each(old in list)
+         {
+            if(old[3] == vendor && Number(old[1]) == price && Math.floor(Number(old[0]) / DAY_SECONDS) == day)
+            {
+               return true;
+            }
+         }
+         return false;
       }
 
       // ---- Better Containers feed -------------------------------------------------------
@@ -534,42 +650,65 @@ package
       private function loadFeedRecord() : void
       {
          var stored:* = undefined;
-         var parsed:Object = null;
          try
          {
             stored = this.codeObj.modStorage.load(FEED_STORE);
             if(stored !== false)
             {
-               parsed = this.parseJson(String(stored)) as Object;
-               if(parsed != null)
-               {
-                  if(parsed.written != null)
-                  {
-                     this.feedWritten = parsed.written;
-                  }
-                  if(parsed.originals != null)
-                  {
-                     this.feedOriginals = parsed.originals;
-                  }
-                  // ownedValues: key -> item value. (Older records kept keys only, as
-                  // "owned"; those are dropped and rebuilt at your machine.)
-                  if(parsed.ownedValues != null)
-                  {
-                     this.ownedValues = parsed.ownedValues;
-                  }
-                  this.marketMode = parsed.marketMode == true;
-               }
+               this.loadReader = beginRead(String(stored));
             }
          }
          catch(error:Error)
          {
             this.addError("feed record: " + error.message);
          }
+         this.addJob("feedRecordLoad",this.feedRecordLoadStep);
       }
 
-      private function saveFeedRecord() : void
+      private function feedRecordLoadStep(deadline:int) : Boolean
       {
-         this.codeObj.modStorage.save(FEED_STORE,"{\"version\":2,\"marketMode\":" + (this.marketMode ? "true" : "false") + ",\"written\":" + encode(this.feedWritten) + ",\"originals\":" + encode(this.feedOriginals) + ",\"ownedValues\":" + encode(this.ownedValues) + "}");
+         var parsed:Object = null;
+         var key:String = null;
+         try
+         {
+            if(this.loadReader != null)
+            {
+               if(!this.readSlice(this.loadReader,deadline))
+               {
+                  return false;
+               }
+               parsed = this.loadReader.doc;
+               if(parsed.written != null)
+               {
+                  this.feedWritten = parsed.written;
+               }
+               if(parsed.originals != null)
+               {
+                  this.feedOriginals = parsed.originals;
+               }
+               // ownedValues: key -> item value. (Older records kept keys only, as
+               // "owned"; those are dropped and rebuilt at your machine.) Items seen at
+               // your machine while this loaded are newer than the stored ones.
+               if(parsed.ownedValues != null)
+               {
+                  for(key in this.ownedValues)
+                  {
+                     parsed.ownedValues[key] = this.ownedValues[key];
+                  }
+                  this.ownedValues = parsed.ownedValues;
+               }
+               this.marketMode = parsed.marketMode == true;
+            }
+         }
+         catch(error:Error)
+         {
+            this.addError("feed record: " + error.message);
+         }
+         this.loadReader = null;
+         this.historyLoaded = true;
+         this.feedPending = true;
+         this.refreshPanel();
+         return true;
       }
 
       // Market value of an item key, as the panel shows it, or NaN when no vendor had it.
@@ -605,39 +744,280 @@ package
       //   Market-price mode: every remembered price and every item you own is set to the
       //   market price, or 0 when no vendor had it. Your own prices are kept in
       //   feedOriginals and put back when the mode is switched off.
-      private function feedBetterContainers() : void
+      // It runs as a job, a slice per frame: forVisit when your own machine is waiting
+      // for it (market-price mode, F10), which marks the visit applied when it is done.
+      private function startFeed(forVisit:Boolean) : void
+      {
+         if(forVisit)
+         {
+            this.feedForVisit = true;
+         }
+         if(this.feedRunning)
+         {
+            this.feedAgain = true;
+            return;
+         }
+         this.beginFeed();
+      }
+
+      private function beginFeed() : void
+      {
+         this.feedRunning = true;
+         this.feedAgain = false;
+         // Prices recorded while the job runs mark the feed stale again.
+         this.feedStale = false;
+         this.feedStep = FEED_LOAD;
+         this.feedDoc = null;
+         this.feedReader = null;
+         this.feedKeys = null;
+         this.feedPrices = null;
+         this.feedCounts = null;
+         this.addJob("feed",this.runFeedStep);
+      }
+
+      private function runFeedStep(deadline:int) : Boolean
       {
          var stored:* = undefined;
-         var doc:Object = null;
-         var counts:Object = null;
+         var key:String = null;
+         var keys:Object = null;
+         var parts:Array = null;
+         var docText:String = null;
+         var first:Object = null;
+         var second:Object = null;
          try
          {
-            stored = this.codeObj.modStorage.load(BC_STORE);
-            doc = stored === false ? {"version":1,"prices":{}} : this.parseJson(String(stored)) as Object;
-            if(doc == null || doc.prices == null || doc.prices is Array || typeof doc.prices != "object")
+            if(this.feedStep == FEED_LOAD)
             {
-               this.diag.feed = "not fed: " + BC_STORE + ".json has no prices object";
-               return;
+               stored = this.codeObj.modStorage.load(BC_STORE);
+               this.feedLoaded = stored === false ? null : String(stored);
+               if(this.feedLoaded == null)
+               {
+                  this.feedDoc = {"version":1,"prices":{}};
+               }
+               else if(this.bcDoc != null && this.feedLoaded == this.bcText)
+               {
+                  this.feedDoc = this.bcDoc;
+               }
+               else
+               {
+                  this.feedReader = beginRead(this.feedLoaded);
+               }
+               this.feedStep = FEED_READ;
             }
-            counts = this.marketMode ? this.feedMarketMode(doc.prices) : this.feedNormal(doc.prices);
-            if(int(counts.changed) > 0 && this.codeObj.modStorage.save(BC_STORE,encode(doc)) != true)
+            if(this.feedStep == FEED_READ)
             {
-               this.addError("modStorage.save(" + BC_STORE + ") returned false");
-               return;
+               if(this.feedReader != null)
+               {
+                  if(!this.readSlice(this.feedReader,deadline))
+                  {
+                     return false;
+                  }
+                  this.feedDoc = this.feedReader.doc;
+                  this.feedReader = null;
+                  this.bcDoc = this.feedDoc;
+                  this.bcText = this.feedLoaded;
+               }
+               if(this.feedDoc == null || this.feedDoc.prices == null || this.feedDoc.prices is Array || typeof this.feedDoc.prices != "object")
+               {
+                  this.diag.feed = "not fed: " + BC_STORE + ".json has no prices object";
+                  return this.finishFeed(false);
+               }
+               this.feedMode = this.marketMode;
+               // The keys whose prices the feed needs, worked out a slice at a time below.
+               keys = {};
+               first = this.feedMode ? this.feedDoc.prices : this.feedWritten;
+               second = this.feedMode ? this.ownedValues : this.history;
+               for(key in first)
+               {
+                  keys[key] = true;
+               }
+               for(key in second)
+               {
+                  keys[key] = true;
+               }
+               this.feedKeys = [];
+               for(key in keys)
+               {
+                  this.feedKeys.push(key);
+               }
+               this.feedIndex = 0;
+               this.feedPrices = {};
+               this.feedStep = FEED_PRICES;
             }
-            this.saveFeedRecord();
-            this.feedStale = false;
-            this.bcPrices = doc.prices;
-            this.bcPricesAt = getTimer();
-            counts.at = nowSeconds();
-            counts.mode = this.marketMode ? "market-price" : "normal";
-            this.diag.feed = counts;
-            this.logEvent("fed Better Containers (" + counts.mode + "): " + encode(counts));
+            if(this.feedStep == FEED_PRICES)
+            {
+               while(this.feedIndex < this.feedKeys.length)
+               {
+                  if(getTimer() >= deadline)
+                  {
+                     return false;
+                  }
+                  key = this.feedKeys[this.feedIndex++];
+                  this.feedPrices[key] = this.feedMode ? this.marketPrice(key) : this.normalFeedPrice(key);
+               }
+               this.feedStep = FEED_APPLY;
+               return false;
+            }
+            if(this.feedStep == FEED_APPLY)
+            {
+               // F10 while the prices were worked out: the run that follows applies the
+               // new mode, so this one writes nothing.
+               if(this.feedMode != this.marketMode)
+               {
+                  this.feedAgain = true;
+                  return this.finishFeed(false);
+               }
+               // Kept until Better Containers' file is saved, so a run that stops before
+               // then does not leave a record of writes that never happened.
+               this.writtenBefore = copyOf(this.feedWritten);
+               this.originalsBefore = copyOf(this.feedOriginals);
+               this.feedCounts = this.feedMode ? this.feedMarketMode(this.feedDoc.prices) : this.feedNormal(this.feedDoc.prices);
+               if(int(this.feedCounts.changed) > 0)
+               {
+                  this.beginEncode([this.feedDoc.prices]);
+                  this.feedStep = FEED_ENCODE_BC;
+               }
+               else
+               {
+                  this.beginEncode([this.feedWritten,this.feedOriginals,this.ownedValues]);
+                  this.feedStep = FEED_ENCODE_RECORD;
+               }
+               return false;
+            }
+            if(this.feedStep == FEED_ENCODE_BC)
+            {
+               if(!this.encodeSlice(deadline))
+               {
+                  return false;
+               }
+               parts = [];
+               for(key in this.feedDoc)
+               {
+                  parts.push(quote(key) + ":" + (key == "prices" ? this.encDone[0] : encode(this.feedDoc[key])));
+               }
+               docText = "{" + parts.join(",") + "}";
+               // Better Containers saved while the job ran (you changed a price): its file
+               // wins, and the feed runs again from it.
+               stored = this.codeObj.modStorage.load(BC_STORE);
+               if((stored === false ? null : String(stored)) != this.feedLoaded)
+               {
+                  this.logEvent("feed restarted: Better Containers saved its prices meanwhile");
+                  this.feedAgain = true;
+                  this.bcDoc = null;
+                  return this.finishFeed(false);
+               }
+               if(this.codeObj.modStorage.save(BC_STORE,docText) != true)
+               {
+                  this.addError("modStorage.save(" + BC_STORE + ") returned false");
+                  this.bcDoc = null;
+                  return this.finishFeed(false);
+               }
+               this.bcDoc = this.feedDoc;
+               this.bcText = docText;
+               this.writtenBefore = null;
+               this.originalsBefore = null;
+               this.beginEncode([this.feedWritten,this.feedOriginals,this.ownedValues]);
+               this.feedStep = FEED_ENCODE_RECORD;
+               return false;
+            }
+            if(this.feedStep == FEED_ENCODE_RECORD)
+            {
+               if(!this.encodeSlice(deadline))
+               {
+                  return false;
+               }
+               this.codeObj.modStorage.save(FEED_STORE,"{\"version\":2,\"marketMode\":" + (this.feedMode ? "true" : "false") + ",\"written\":" + this.encDone[0] + ",\"originals\":" + this.encDone[1] + ",\"ownedValues\":" + this.encDone[2] + "}");
+               this.bcPrices = this.feedDoc.prices;
+               this.bcPricesAt = getTimer();
+               this.feedCounts.at = nowSeconds();
+               this.feedCounts.mode = this.feedMode ? "market-price" : "normal";
+               this.diag.feed = this.feedCounts;
+               this.logEvent("fed Better Containers (" + this.feedCounts.mode + "): " + encode(this.feedCounts));
+               return this.finishFeed(true);
+            }
          }
          catch(error:Error)
          {
             this.addError("feed: " + error.message);
+            // The kept parse may hold this run's unsaved changes.
+            this.bcDoc = null;
+            return this.finishFeed(false);
          }
+         return this.finishFeed(false);
+      }
+
+      // Ends the feed job (returns true, for runFeedStep), then runs it again if it was
+      // asked for meanwhile, or marks your machine's visit applied.
+      private function finishFeed(fed:Boolean) : Boolean
+      {
+         this.feedRunning = false;
+         this.feedDoc = null;
+         this.feedReader = null;
+         this.feedKeys = null;
+         this.feedPrices = null;
+         this.encObjects = null;
+         this.encDone = null;
+         if(this.writtenBefore != null)
+         {
+            this.feedWritten = this.writtenBefore;
+            this.feedOriginals = this.originalsBefore;
+            this.writtenBefore = null;
+            this.originalsBefore = null;
+         }
+         if(!fed)
+         {
+            this.feedStale = true;
+         }
+         if(this.feedAgain)
+         {
+            this.beginFeed();
+            return true;
+         }
+         if(this.feedForVisit)
+         {
+            this.feedForVisit = false;
+            this.visitApplied = true;
+            this.appliedAfterManager = this.managerOpenedThisVisit;
+            this.refreshPanel();
+         }
+         return true;
+      }
+
+      // The price worked out for key by this feed run, or worked out now for a key that
+      // turned up since (an item first seen at your machine meanwhile).
+      private function feedPriceOf(key:String) : Number
+      {
+         if(this.feedPrices[key] === undefined)
+         {
+            this.feedPrices[key] = this.feedMode ? this.marketPrice(key) : this.normalFeedPrice(key);
+         }
+         return Number(this.feedPrices[key]);
+      }
+
+      private static function copyOf(source:Object) : Object
+      {
+         var out:Object = {};
+         var key:String = null;
+         for(key in source)
+         {
+            out[key] = source[key];
+         }
+         return out;
+      }
+
+      // Better Containers' file, parsed. Parsing is the slow part, so the last parse (or
+      // what the feed last wrote) is reused while the text is unchanged.
+      private function readBcDoc(text:String) : Object
+      {
+         if(this.bcDoc != null && text == this.bcText)
+         {
+            return this.bcDoc;
+         }
+         var reader:Object = beginRead(text);
+         this.readSlice(reader,int.MAX_VALUE);
+         this.bcDoc = reader.doc;
+         this.bcText = text;
+         return this.bcDoc;
       }
 
       private function feedNormal(prices:Object) : Object
@@ -678,7 +1058,7 @@ package
          }
          for each(key in keys)
          {
-            if(this.normalFeedPrice(key) < 0)
+            if(this.feedPriceOf(key) < 0)
             {
                if(Number(this.feedWritten[key]) != REMOVED && this.isOurs(key,prices[key]))
                {
@@ -691,7 +1071,7 @@ package
          }
          for(key in this.history)
          {
-            price = this.normalFeedPrice(key);
+            price = int(this.feedPriceOf(key));
             if(price < 0)
             {
                continue;
@@ -765,7 +1145,7 @@ package
          }
          for(key in keys)
          {
-            market = this.marketPrice(key);
+            market = this.feedPriceOf(key);
             // No market price: the item value (known for items seen at your machine), or
             // no remembered price at all (REMOVED), so Better Containers uses the item
             // value itself. Never 0: "Sell checked" would list those items for free.
@@ -900,6 +1280,11 @@ package
          {
             this.feedStale = true;
             this.visitApplied = false;
+            // A feed already running for this visit runs again with these items.
+            if(this.feedRunning && this.feedForVisit)
+            {
+               this.feedAgain = true;
+            }
          }
       }
 
@@ -941,21 +1326,26 @@ package
                this.managerOpenedThisVisit = true;
             }
             this.managerKeyDown = managerDown;
+            // The mode and your own prices are still being read: a feed now would work from
+            // an empty record.
+            if(!this.historyLoaded)
+            {
+               this.modeKeyDown = modeDown;
+               return;
+            }
             if(modeDown && !this.modeKeyDown)
             {
                this.marketMode = !this.marketMode;
                this.logEvent("market-price mode " + (this.marketMode ? "on" : "off"));
-               this.feedBetterContainers();
-               this.visitApplied = true;
-               this.appliedAfterManager = this.managerOpenedThisVisit;
+               // The feed job marks the visit applied when it is done.
+               this.visitApplied = false;
+               this.startFeed(true);
                this.refreshPanel();
             }
             this.modeKeyDown = modeDown;
-            if(this.marketMode && !this.visitApplied && (this.ownedStashSeen || getTimer() - this.visitStartedAt > MARKET_APPLY_WAIT_MS))
+            if(this.marketMode && !this.visitApplied && !this.feedForVisit && (this.ownedStashSeen || getTimer() - this.visitStartedAt > MARKET_APPLY_WAIT_MS))
             {
-               this.feedBetterContainers();
-               this.visitApplied = true;
-               this.appliedAfterManager = this.managerOpenedThisVisit;
+               this.startFeed(true);
                this.refreshPanel();
             }
          }
@@ -971,26 +1361,6 @@ package
          return int(key.substr(key.lastIndexOf("|") + 1));
       }
 
-      // Entries recorded before the file loaded go after the stored ones.
-      private function mergeLoaded(items:Object) : void
-      {
-         var key:String = null;
-         var merged:Object = {};
-         for(key in items)
-         {
-            if(items[key] is Array)
-            {
-               merged[key] = (items[key] as Array).concat();
-            }
-         }
-         for(key in this.history)
-         {
-            merged[key] = merged[key] is Array ? (merged[key] as Array).concat(this.history[key]) : this.history[key];
-         }
-         this.history = merged;
-         this.historyVersion++;
-      }
-
       private function onSaveTimer(e:TimerEvent) : void
       {
          if(this.codeObj == null)
@@ -999,18 +1369,15 @@ package
          }
          try
          {
-            if(this.historyDirty && this.historyLoaded && !this.historySaveBlocked)
+            if(this.historyDirty && this.historyLoaded && !this.historySaveBlocked && !this.historySaving)
             {
                this.historyDirty = false;
-               if(this.codeObj.modStorage.save(HISTORY_STORE,this.encodeHistory()) != true)
-               {
-                  this.addError("modStorage.save(" + HISTORY_STORE + ") returned false");
-               }
+               this.startHistorySave();
             }
-            if(this.feedPending && this.historyLoaded && !this.menuOpen())
+            if(this.feedPending && this.historyLoaded && !this.menuOpen() && getTimer() - this.menuClosedAt >= FEED_QUIET_MS)
             {
                this.feedPending = false;
-               this.feedBetterContainers();
+               this.startFeed(false);
             }
             // Full diagnostics: everything, whenever it changes. Otherwise a short summary
             // with no vendor names, written at login and when an error is added.
@@ -1031,9 +1398,193 @@ package
          }
       }
 
-      private function encodeHistory() : String
+      // ---- Jobs: long work a slice per frame --------------------------------------------
+
+      // step(deadline) works until getTimer() reaches deadline, then returns false, or
+      // returns true when the job is done. Its time is kept in diag.timings[name].
+      private function addJob(name:String, step:Function) : void
       {
-         return "{\"version\":1,\"build\":" + quote(BUILD) + ",\"fields\":[\"time\",\"price\",\"count\",\"vendor\",\"menuType\"],\"items\":" + encode(this.history) + "}";
+         this.jobs.push({
+            "name":name,
+            "step":step,
+            "startedAt":getTimer(),
+            "cpu":0,
+            "frames":0,
+            "longest":0
+         });
+         addEventListener(Event.ENTER_FRAME,this.runJobs);
+      }
+
+      private function runJobs(e:Event) : void
+      {
+         var budget:int = JOB_BUDGET_MS;
+         var deadline:int = 0;
+         var job:Object = null;
+         var started:int = 0;
+         var spent:int = 0;
+         var done:Boolean = false;
+         var frameOf:Object = {};
+         if(!this.historyLoaded)
+         {
+            budget = LOAD_BUDGET_MS;
+         }
+         else if(this.feedForVisit && this.menuOpen())
+         {
+            budget = VISIT_BUDGET_MS;
+         }
+         deadline = getTimer() + budget;
+         while(this.jobs.length > 0 && getTimer() < deadline)
+         {
+            job = this.jobs[0];
+            started = getTimer();
+            try
+            {
+               done = job.step(deadline) == true;
+            }
+            catch(error:Error)
+            {
+               // Steps catch their own errors and clean up; this only keeps a bug in one
+               // from running every frame.
+               this.addError(job.name + ": " + error.message);
+               done = true;
+            }
+            spent = getTimer() - started;
+            job.cpu += spent;
+            job.longest = Math.max(job.longest,spent);
+            if(frameOf[job.name] == null)
+            {
+               frameOf[job.name] = true;
+               job.frames++;
+            }
+            if(done)
+            {
+               this.jobs.shift();
+               // The short diag file gets each job's first time this session, and every
+               // feed's, which runs only after vendor visits.
+               if(this.diag.timings[job.name] == null || job.name == "feed")
+               {
+                  this.diagMustSave = true;
+               }
+               this.diag.timings[job.name] = {
+                  "cpuMs":job.cpu,
+                  "wallMs":getTimer() - job.startedAt,
+                  "frames":job.frames,
+                  "longestSliceMs":job.longest,
+                  "at":nowSeconds()
+               };
+               this.diagDirty = true;
+            }
+         }
+         if(this.jobs.length == 0)
+         {
+            removeEventListener(Event.ENTER_FRAME,this.runJobs);
+         }
+      }
+
+      // Starts encoding objects (flat key -> value maps) for encodeSlice.
+      private function beginEncode(objects:Array) : void
+      {
+         this.encObjects = objects.concat();
+         this.encDone = [];
+         this.encKeys = null;
+      }
+
+      // Encodes the objects given to beginEncode until deadline. True once all are done,
+      // their JSON in encDone, in order.
+      private function encodeSlice(deadline:int) : Boolean
+      {
+         var key:String = null;
+         var obj:Object = null;
+         while(this.encObjects.length > 0)
+         {
+            obj = this.encObjects[0];
+            if(this.encKeys == null)
+            {
+               this.encKeys = [];
+               for(key in obj)
+               {
+                  this.encKeys.push(key);
+               }
+               this.encIndex = 0;
+               this.encParts = [];
+            }
+            while(this.encIndex < this.encKeys.length)
+            {
+               if(getTimer() >= deadline)
+               {
+                  return false;
+               }
+               key = this.encKeys[this.encIndex++];
+               // Removed since the keys were listed: left out.
+               if(obj[key] !== undefined)
+               {
+                  this.encParts.push(quote(key) + ":" + encode(obj[key]));
+               }
+            }
+            this.encDone.push("{" + this.encParts.join(",") + "}");
+            this.encObjects.shift();
+            this.encKeys = null;
+            this.encParts = null;
+         }
+         return true;
+      }
+
+      // Saves the history as a job. Items recorded while it runs make the history dirty
+      // again, so the next save timer picks them up.
+      private function startHistorySave() : void
+      {
+         var key:String = null;
+         this.saveKeys = [];
+         for(key in this.history)
+         {
+            this.saveKeys.push(key);
+         }
+         this.saveParts = [];
+         this.saveIndex = 0;
+         this.historySaving = true;
+         this.addJob("historySave",this.historySaveStep);
+      }
+
+      private function historySaveStep(deadline:int) : Boolean
+      {
+         var key:String = null;
+         var list:Array = null;
+         var text:* = undefined;
+         try
+         {
+            while(this.saveIndex < this.saveKeys.length)
+            {
+               if(getTimer() >= deadline)
+               {
+                  return false;
+               }
+               key = this.saveKeys[this.saveIndex++];
+               list = this.history[key] as Array;
+               if(list == null)
+               {
+                  continue;
+               }
+               text = this.itemText[key];
+               if(text === undefined)
+               {
+                  text = quote(key) + ":" + encode(list);
+                  this.itemText[key] = text;
+               }
+               this.saveParts.push(text);
+            }
+            if(this.codeObj.modStorage.save(HISTORY_STORE,"{\"version\":1,\"build\":" + quote(BUILD) + ",\"fields\":[\"time\",\"price\",\"count\",\"vendor\",\"menuType\"],\"items\":{" + this.saveParts.join(",") + "}}") != true)
+            {
+               this.addError("modStorage.save(" + HISTORY_STORE + ") returned false");
+            }
+         }
+         catch(error:Error)
+         {
+            this.addError("save: " + error.message);
+         }
+         this.historySaving = false;
+         this.saveKeys = null;
+         this.saveParts = null;
+         return true;
       }
 
       // ---- Data providers -----------------------------------------------------------
@@ -1218,10 +1769,13 @@ package
             break;
          }
          this.visitModes = {};
+         this.menuClosedAt = getTimer();
          if(this.feedStale)
          {
             this.feedPending = true;
          }
+         // A feed still running for this visit finishes, but no longer marks a visit.
+         this.feedForVisit = false;
          this.typeData = null;
          this.offersData = null;
          this.inventoryData = null;
@@ -1382,26 +1936,23 @@ package
       private function record(key:String, price:Number, count:int, vendor:String, mode:uint) : Boolean
       {
          var now:Number = nowSeconds();
-         var day:Number = Math.floor(now / DAY_SECONDS);
          var list:Array = this.history[key] as Array;
-         var old:Array = null;
          if(list == null)
          {
             list = [];
             this.history[key] = list;
+            this.indexKey(key);
          }
-         for each(old in list)
+         if(hasEntry(list,vendor,price,now))
          {
-            if(old[3] == vendor && Number(old[1]) == price && Math.floor(Number(old[0]) / DAY_SECONDS) == day)
-            {
-               return false;
-            }
+            return false;
          }
          list.push([now,price,count,vendor,mode]);
          if(list.length > MAX_PER_ITEM)
          {
             list.splice(0,list.length - MAX_PER_ITEM);
          }
+         delete this.itemText[key];
          this.diag.recorded = int(this.diag.recorded) + 1;
          (this.diag.lastRecorded as Array).push(key + " = " + price);
          if((this.diag.lastRecorded as Array).length > 10)
@@ -1575,17 +2126,29 @@ package
       // History entries for a legendary item: same name and star count, any level.
       private function legendaryEntries(name:String, stars:int) : Array
       {
-         var wanted:String = plainName(name);
          var out:Array = [];
          var key:String = null;
-         for(key in this.history)
+         var keys:Array = this.keysByName[plainName(name)] as Array;
+         for each(key in keys)
          {
-            if(starsOf(key) == stars && plainName(key.substr(0,key.indexOf("|"))) == wanted)
+            if(starsOf(key) == stars && this.history[key] is Array)
             {
                out = out.concat(this.history[key]);
             }
          }
          return out;
+      }
+
+      private function indexKey(key:String) : void
+      {
+         var name:String = plainName(key.substr(0,key.indexOf("|")));
+         var keys:Array = this.keysByName[name] as Array;
+         if(keys == null)
+         {
+            keys = [];
+            this.keysByName[name] = keys;
+         }
+         keys.push(key);
       }
 
       // Saves the highlighted legendary item's list entry and item card to the diag file
@@ -1632,12 +2195,12 @@ package
       // Every history entry whose item name matches, across levels and star counts.
       private function entriesByName(name:String) : Array
       {
-         var wanted:String = plainName(name);
          var out:Array = [];
          var key:String = null;
-         for(key in this.history)
+         var keys:Array = this.keysByName[plainName(name)] as Array;
+         for each(key in keys)
          {
-            if(plainName(key.substr(0,key.indexOf("|"))) == wanted)
+            if(this.history[key] is Array)
             {
                out = out.concat(this.history[key]);
             }
@@ -1677,7 +2240,7 @@ package
          return name.length > maxLength ? name.substr(0,maxLength - 1) + "..." : name;
       }
 
-      // Better Containers' remembered prices, re-read each time your own machine opens.
+      // Better Containers' remembered prices, re-read every BC_REREAD_MS at your own machine.
       private function loadBcPrices() : void
       {
          var stored:* = undefined;
@@ -1692,17 +2255,12 @@ package
             if(stored === false)
             {
                this.bcPrices = {};
+               this.bcDoc = null;
                this.bcText = null;
                return;
             }
-            // Parsing is the slow part; skip it when the file has not changed.
-            if(this.bcPrices != null && String(stored) == this.bcText)
-            {
-               return;
-            }
-            doc = this.parseJson(String(stored)) as Object;
+            doc = this.readBcDoc(String(stored));
             this.bcPrices = doc != null && doc.prices != null ? doc.prices : null;
-            this.bcText = String(stored);
          }
          catch(error:Error)
          {
@@ -1792,6 +2350,12 @@ package
          if(!this.menuOpen() || this.typeData == null || uint(this.typeData.menuType) != MODE_VENDING_MACHINE)
          {
             this.showPanel(null);
+            return;
+         }
+         // Prices worked out from part of the history would be wrong.
+         if(this.codeObj != null && !this.historyLoaded)
+         {
+            this.showPanel([[piece("PRICESCOUT","label"),piece("loading your price history...","dim")]]);
             return;
          }
          if(this.cardHandle != 0)
@@ -2084,7 +2648,18 @@ package
          else
          {
             line.push(piece("OFF","dim"));
-            line.push(piece(this.visitApplied ? "your prices are back" : "F10 sets every BC price to market (" + this.markupText() + " when no data)","dimgap"));
+            if(this.visitApplied)
+            {
+               line.push(piece("your prices are back","dimgap"));
+            }
+            else if(this.feedForVisit)
+            {
+               line.push(piece("putting your prices back...","dimgap"));
+            }
+            else
+            {
+               line.push(piece("F10 sets every BC price to market (" + this.markupText() + " when no data)","dimgap"));
+            }
          }
          if(this.appliedAfterManager)
          {
@@ -2411,9 +2986,17 @@ package
          {
             return;
          }
+         // Every provider event updates the status; most change nothing, and laying the
+         // text out again each time is wasted work.
+         text = "PriceScout " + BUILD + ": " + text;
+         if(text == this.statusLine)
+         {
+            return;
+         }
+         this.statusLine = text;
          try
          {
-            this.status.text = "PriceScout " + BUILD + ": " + text;
+            this.status.text = text;
             this.status.setTextFormat(this.statusFormat);
             boxWidth = this.status.textWidth > 0 ? this.status.textWidth + 4 : 360;
             boxHeight = this.status.textHeight > 0 ? this.status.textHeight + 4 : 22;
@@ -2610,6 +3193,225 @@ package
             i++;
          }
          return out + "\"";
+      }
+
+      // Reads a big JSON object a slice at a time: call readSlice until it returns true, then
+      // use reader.doc. It takes the members of the object, and of the objects directly in
+      // it, one per step. With onItem, the inner members go to onItem(section, key, value)
+      // instead of into doc.
+      //   The text is read through a short window: finding a character far into a long
+      // string can mean counting from its start, which made a big history very slow to read.
+      private static function beginRead(text:String, onItem:Function = null) : Object
+      {
+         return {
+            "text":text,
+            "length":text.length,
+            "onItem":onItem,
+            "base":0,
+            "size":READ_WINDOW,
+            "window":null,
+            "pos":0,
+            "backslash":-1,
+            "doc":null,
+            "inner":null,
+            "section":null,
+            "first":true,
+            "found":null,
+            "key":null,
+            "value":null,
+            "done":false
+         };
+      }
+
+      // Reads until deadline. True once the whole object is read; throws if it is not JSON.
+      private function readSlice(reader:Object, deadline:int) : Boolean
+      {
+         while(reader.done != true)
+         {
+            if(getTimer() >= deadline)
+            {
+               return false;
+            }
+            this.readStep(reader);
+         }
+         return true;
+      }
+
+      private function readStep(reader:Object) : void
+      {
+         var start:int = int(reader.pos);
+         if(reader.window == null)
+         {
+            reader.window = reader.text.substr(reader.base,reader.size);
+            reader.backslash = -1;
+         }
+         this.jsonText = reader.window;
+         this.jsonPos = start;
+         this.jsonBackslash = int(reader.backslash);
+         try
+         {
+            this.readMember(reader);
+         }
+         catch(error:Error)
+         {
+            if(int(reader.base) + this.jsonText.length >= int(reader.length))
+            {
+               throw new Error(error.message + " of the part from " + reader.base);
+            }
+            // Most likely cut off by the end of the window: read it again from a window
+            // that starts at it, or from a longer one if this one already did.
+            reader.size = start > 0 ? READ_WINDOW : int(reader.size) * 2;
+            reader.base = int(reader.base) + start;
+            reader.pos = 0;
+            reader.window = null;
+            return;
+         }
+         reader.pos = this.jsonPos;
+         reader.backslash = this.jsonBackslash;
+         if(reader.found == "start")
+         {
+            reader.doc = {};
+         }
+         else if(reader.found == "open")
+         {
+            reader.inner = {};
+            reader.section = reader.key;
+            reader.doc[reader.key] = reader.inner;
+            reader.first = true;
+         }
+         else if(reader.found == "close")
+         {
+            reader.done = reader.inner == null;
+            reader.inner = null;
+            reader.first = false;
+         }
+         else
+         {
+            reader.first = false;
+            if(reader.inner == null)
+            {
+               reader.doc[reader.key] = reader.value;
+            }
+            else if(reader.onItem != null)
+            {
+               reader.onItem(reader.section,reader.key,reader.value);
+            }
+            else
+            {
+               reader.inner[reader.key] = reader.value;
+            }
+         }
+      }
+
+      // Parses the next piece at jsonPos into found, key and value, and changes nothing else,
+      // so readStep can try it again. Throws when it is not all in the window.
+      private function readMember(reader:Object) : void
+      {
+         var c:String = null;
+         this.jsonSpace();
+         c = this.jsonText.charAt(this.jsonPos);
+         if(reader.doc == null)
+         {
+            if(c != "{")
+            {
+               throw new Error("JSON: expected { at " + this.jsonPos);
+            }
+            this.jsonPos++;
+            reader.found = "start";
+            return;
+         }
+         if(c == "}")
+         {
+            this.jsonPos++;
+            if(reader.inner == null)
+            {
+               this.jsonSpace();
+               if(this.jsonPos != this.jsonText.length || int(reader.base) + this.jsonPos != int(reader.length))
+               {
+                  throw new Error("JSON: trailing text at " + this.jsonPos);
+               }
+            }
+            reader.found = "close";
+            return;
+         }
+         if(reader.first != true)
+         {
+            if(c != ",")
+            {
+               throw new Error("JSON: expected , or } at " + this.jsonPos);
+            }
+            this.jsonPos++;
+            this.jsonSpace();
+         }
+         reader.key = this.jsonString();
+         this.jsonSpace();
+         if(this.jsonText.charAt(this.jsonPos) != ":")
+         {
+            throw new Error("JSON: expected : at " + this.jsonPos);
+         }
+         this.jsonPos++;
+         this.jsonSpace();
+         if(reader.inner == null && this.jsonText.charAt(this.jsonPos) == "{")
+         {
+            this.jsonPos++;
+            reader.found = "open";
+            return;
+         }
+         reader.value = reader.inner != null && reader.onItem != null ? this.jsonPrices() : this.jsonValue();
+         // What follows shows the value is whole: a number could be cut in two.
+         this.jsonSpace();
+         c = this.jsonText.charAt(this.jsonPos);
+         if(c != "," && c != "}")
+         {
+            throw new Error("JSON: expected , or } at " + this.jsonPos);
+         }
+         reader.found = "member";
+      }
+
+      // An item's [[time,price,count,"vendor",menuType],...] as PriceScout writes it, split
+      // natively, which takes far fewer steps than reading each character. Anything else
+      // is left to jsonValue.
+      private function jsonPrices() : *
+      {
+         var start:int = this.jsonPos;
+         var end:int = 0;
+         var body:String = null;
+         var row:String = null;
+         var rows:Array = null;
+         var fields:Array = null;
+         var vendor:String = null;
+         var out:Array = [];
+         if(this.jsonText.substr(start,2) != "[[")
+         {
+            return this.jsonValue();
+         }
+         end = this.jsonText.indexOf("]]",start);
+         if(end < 0)
+         {
+            return this.jsonValue();
+         }
+         body = this.jsonText.substring(start + 2,end);
+         if(body.indexOf("\\") >= 0)
+         {
+            return this.jsonValue();
+         }
+         rows = body.split("],[");
+         for each(row in rows)
+         {
+            fields = row.split(",");
+            if(fields.length != 5)
+            {
+               return this.jsonValue();
+            }
+            vendor = fields[3];
+            if(vendor.length < 2 || vendor.charAt(0) != "\"" || vendor.indexOf("\"",1) != vendor.length - 1 || fields[0] == "" || fields[1] == "" || fields[2] == "" || fields[4] == "" || isNaN(Number(fields[0])) || isNaN(Number(fields[1])) || isNaN(Number(fields[2])) || isNaN(Number(fields[4])))
+            {
+               return this.jsonValue();
+            }
+            out.push([Number(fields[0]),Number(fields[1]),Number(fields[2]),vendor.substring(1,vendor.length - 1),Number(fields[4])]);
+         }
+         this.jsonPos = end + 2;
+         return out;
       }
 
       // Small JSON reader; Scaleform has no native JSON class.

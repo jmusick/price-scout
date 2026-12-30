@@ -128,12 +128,16 @@ While a vending machine is open, a panel at the bottom centre shows:
   recipes you already know are left out.
 - At your own machine, market-price mode and its F10 switch.
 
+The saved history is read a little per frame after you load into a world, so a big one
+doesn't freeze the game. Until it is in, the panel says `loading your price history...`,
+and F10 and the Better Containers feed wait; prices you browse meanwhile are still recorded.
+
 Better Containers' Vendor manager (M) keeps its own highlight that the game never sees, so
 the panel keeps describing the item highlighted in the window underneath and names it.
 
 ### Better Containers feed
 
-When no menu is open, PriceScout adds its sell price to Better Containers' remembered sale
+A few seconds after the last menu closes, PriceScout adds its sell price to Better Containers' remembered sale
 prices (`bettercontainers_vendorprices.json`), which its Vendor manager uses as the
 starting price when you put an item up for sale:
 
@@ -147,7 +151,7 @@ Press F10 while your own vending machine is open, before pressing M for the Vend
 manager. Every remembered price, and every item you have at the machine, is then set to
 PriceScout's sell price, or to the **item value +30%** when fewer than 2 vendors had the
 item (the markup is the `noMarketMarkupPercent` setting), rounded to `roundTo`.
-It stays on, and is reapplied whenever a menu closes, until you press F10 again.
+It stays on, and is reapplied a few seconds after a menu closes, until you press F10 again.
 
 - Better Containers reads remembered prices on the first M press of a machine visit. If
   you switch the mode after that, close and reopen the machine.
@@ -177,7 +181,7 @@ Everything is in the game's `Data\modsdata\` folder, saved through xScal:
 | `pricescout_history.json` | Recorded prices: time, price, quantity, a hash of the vendor's name, menu type. Entries older than 60 days are dropped at login. |
 | `pricescout_bcfeed.json` | Prices written into Better Containers, your prices saved by market-price mode, item values of what you own, and whether the mode is on. |
 | `pricescout_settings.json` | Settings, created on first run, with missing ones added: `"diagnostics": false` (true for full diagnostics), `"noMarketMarkupPercent": 30` (the markup on the item value for items with no market price, and in blending), and the [sell method](#sell-methods) settings `"sellMethod": "percentile"`, `"sellPercentile": 25`, `"undercutPercent": 5`, `"itemValueWeight": 0` and `"roundTo": 5` (1 to 1000 caps, or `"none"`). A value out of range uses the default; an unknown `sellMethod` uses `"percentile"` and is reported in `pricescout_diag.json`. |
-| `pricescout_diag.json` | A short status summary, written at login and on errors. With `"diagnostics": true`, the full diagnostics instead: event log, data samples, legendary item cards and the last vendor's name. |
+| `pricescout_diag.json` | A short status summary, written at login, on errors and after each Better Containers feed, with how long loading, saving and the feed took (`timings`). With `"diagnostics": true`, the full diagnostics instead: event log, data samples, legendary item cards and the last vendor's name. |
 
 To purge everything, with the game closed: run `tools\bcfeed.py remove` first (it needs
 `pricescout_bcfeed.json`), then delete `Data\modsdata\pricescout_*`.
